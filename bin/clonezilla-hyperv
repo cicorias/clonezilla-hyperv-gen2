@@ -1,0 +1,400 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+IFS=$'\n\t'
+
+# =============================================================================
+# clonezilla-hyperv - Modify Clonezilla Live ISO to add Hyper-V support
+# =============================================================================
+# Version: 1.0.0
+# Author: Auto-generated script
+# Description: Adds Hyper-V drivers to Clonezilla Live initrd for UEFI PXE boot
+# =============================================================================
+
+readonly SCRIPT_NAME="$(basename "${0}")"
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
+readonly PROJECT_ROOT="$(dirname "${SCRIPT_DIR}")"
+readonly VERSION="1.0.0"
+
+# Source shared libraries
+# shellcheck source=../lib/logging.sh
+source "${PROJECT_ROOT}/lib/logging.sh"
+# shellcheck source=../lib/cli.sh
+source "${PROJECT_ROOT}/lib/cli.sh"
+
+# Default configuration
+readonly DEFAULT_ISO_URL=""
+readonly DEFAULT_OUTPUT_DIR="./output"
+readonly DEFAULT_WORK_DIR="./work"
+readonly DEFAULT_TIMEOUT="300"
+readonly DEFAULT_RETRIES="3"
+readonly DEFAULT_SLEEP="2"
+
+# Global variables
+ISO_URL="${ISO_URL:-${DEFAULT_ISO_URL}}"
+OUTPUT_DIR="${OUTPUT_DIR:-${DEFAULT_OUTPUT_DIR}}"
+WORK_DIR="${WORK_DIR:-${DEFAULT_WORK_DIR}}"
+TIMEOUT="${TIMEOUT:-${DEFAULT_TIMEOUT}}"
+RETRIES="${RETRIES:-${DEFAULT_RETRIES}}"
+SLEEP="${SLEEP:-${DEFAULT_SLEEP}}"
+QUIET="${QUIET:-false}"
+DRY_RUN="${DRY_RUN:-false}"
+LOCKFILE="/tmp/${SCRIPT_NAME}.lock"
+
+# Load configuration files
+load_config() {
+  local config_file="${PROJECT_ROOT}/etc/${SCRIPT_NAME}.conf"
+  local local_config="${PROJECT_ROOT}/env/${SCRIPT_NAME}.local"
+  
+  [[ -r "${config_file}" ]] && source "${config_file}" || true
+  [[ -r "${local_config}" ]] && source "${local_config}" || true
+}
+
+# Error handler
+on_error() {
+  local line_no="${1}"
+  local bash_command="${2}"
+  error "Error on line ${line_no}: ${bash_command}"
+  exit 1
+}
+
+# Cleanup function
+cleanup() {
+  local exit_code=$?
+  [[ -f "${LOCKFILE}" ]] && rm -f "${LOCKFILE}"
+  if [[ -d "${WORK_DIR}" && "${WORK_DIR}" != "/" ]]; then
+    debug "Cleaning up work directory: ${WORK_DIR}"
+    rm -rf "${WORK_DIR}"
+  fi
+  exit ${exit_code}
+}
+
+# Set up traps
+trap 'on_error "${LINENO}" "${BASH_COMMAND}"' ERR
+trap cleanup EXIT
+
+# Validation helpers
+require_cmd() {
+  local cmd="${1}"
+  if ! command -v "${cmd}" &>/dev/null; then
+    die "Required command not found: ${cmd}" 4
+  fi
+}
+
+require_nonempty() {
+  local var_name="${1}"
+  local var_value="${2}"
+  if [[ -z "${var_value}" ]]; then
+    die "Required parameter is empty: ${var_name}" 3
+  fi
+}
+
+require_int() {
+  local var_name="${1}"
+  local var_value="${2}"
+  if ! [[ "${var_value}" =~ ^[0-9]+$ ]]; then
+    die "Parameter must be an integer: ${var_name}=${var_value}" 3
+  fi
+}
+
+# Retry wrapper
+retry() {
+  local attempts="${1}"
+  local sleep_time="${2}"
+  shift 2
+  
+  local count=0
+  until "$@"; do
+    count=$((count + 1))
+    if [[ ${count} -eq ${attempts} ]]; then
+      error "Command failed after ${attempts} attempts: $*"
+      return 1
+    fi
+    warn "Command failed (attempt ${count}/${attempts}), retrying in ${sleep_time}s: $*"
+    sleep "${sleep_time}"
+  done
+}
+
+# Lockfile management
+acquire_lock() {
+  if [[ -f "${LOCKFILE}" ]]; then
+    local pid
+    pid=$(<"${LOCKFILE}")
+    if kill -0 "${pid}" 2>/dev/null; then
+      die "Another instance is already running (PID: ${pid})" 5
+    else
+      warn "Removing stale lockfile"
+      rm -f "${LOCKFILE}"
+    fi
+  fi
+  printf '%d\n' "$$" > "${LOCKFILE}"
+}
+
+# Show usage
+show_usage() {
+  cat << EOF
+Usage: ${SCRIPT_NAME} [OPTIONS]
+
+Modify Clonezilla Live ISO to add Hyper-V support for UEFI PXE boot.
+
+OPTIONS:
+    -i, --iso URL           Clonezilla Live ISO URL or file path (required)
+    -o, --output DIR        Output directory (default: ${DEFAULT_OUTPUT_DIR})
+    -w, --work-dir DIR      Working directory (default: ${DEFAULT_WORK_DIR})
+    -q, --quiet             Suppress non-error output
+        --dry-run           Show what would be done without making changes
+    -h, --help              Show this help message
+    -v, --version           Show version information
+
+EXAMPLES:
+    ${SCRIPT_NAME} -i clonezilla-live-3.2.2-15-amd64.iso
+    ${SCRIPT_NAME} --dry-run -i https://downloads.sourceforge.net/clonezilla/clonezilla-live-3.2.2-15-amd64.iso
+    ${SCRIPT_NAME} -i clonezilla.iso -o /tftpboot/clonezilla-hyperv
+
+EXIT CODES:
+    0   Success
+    2   Usage error
+    3   Configuration error
+    4   Dependency error
+    5   Lock error
+    11  ISO processing error
+    12  Initrd modification error
+EOF
+}
+
+# Parse command line arguments
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "${1}" in
+      -i|--iso)
+        require_nonempty "ISO_URL" "${2:-}"
+        ISO_URL="${2}"
+        shift 2
+        ;;
+      -o|--output)
+        require_nonempty "OUTPUT_DIR" "${2:-}"
+        OUTPUT_DIR="${2}"
+        shift 2
+        ;;
+      -w|--work-dir)
+        require_nonempty "WORK_DIR" "${2:-}"
+        WORK_DIR="${2}"
+        shift 2
+        ;;
+      -q|--quiet)
+        QUIET=true
+        shift
+        ;;
+      --dry-run)
+        DRY_RUN=true
+        shift
+        ;;
+      -h|--help)
+        show_usage
+        exit 0
+        ;;
+      -v|--version)
+        printf '%s version %s\n' "${SCRIPT_NAME}" "${VERSION}"
+        exit 0
+        ;;
+      -*)
+        die "Unknown option: ${1}" 2
+        ;;
+      *)
+        die "Unexpected argument: ${1}" 2
+        ;;
+    esac
+  done
+}
+
+# Validate configuration
+validate_config() {
+  require_nonempty "ISO_URL" "${ISO_URL}"
+  require_int "TIMEOUT" "${TIMEOUT}"
+  require_int "RETRIES" "${RETRIES}"
+  require_int "SLEEP" "${SLEEP}"
+  
+  # Check dependencies
+  require_cmd "curl"
+  require_cmd "mount"
+  require_cmd "umount"
+  require_cmd "cpio"
+  require_cmd "gzip"
+  require_cmd "find"
+  require_cmd "modinfo"
+}
+
+# Download or copy ISO file
+get_iso() {
+  local iso_path="${WORK_DIR}/clonezilla.iso"
+  
+  if [[ "${ISO_URL}" =~ ^https?:// ]]; then
+    info "Downloading ISO from: ${ISO_URL}"
+    if [[ "${DRY_RUN}" == "true" ]]; then
+      info "[DRY-RUN] Would download: ${ISO_URL} -> ${iso_path}"
+    else
+      retry "${RETRIES}" "${SLEEP}" curl -L --max-time "${TIMEOUT}" -o "${iso_path}" "${ISO_URL}"
+    fi
+  else
+    info "Copying ISO from: ${ISO_URL}"
+    if [[ "${DRY_RUN}" == "true" ]]; then
+      info "[DRY-RUN] Would copy: ${ISO_URL} -> ${iso_path}"
+    else
+      cp "${ISO_URL}" "${iso_path}"
+    fi
+  fi
+  
+  printf '%s\n' "${iso_path}"
+}
+
+# Extract ISO contents
+extract_iso() {
+  local iso_path="${1}"
+  local mount_point="${WORK_DIR}/iso_mount"
+  local extract_dir="${WORK_DIR}/iso_extract"
+  
+  info "Extracting ISO contents"
+  
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    info "[DRY-RUN] Would extract ISO: ${iso_path} -> ${extract_dir}"
+    return 0
+  fi
+  
+  mkdir -p "${mount_point}" "${extract_dir}"
+  
+  # Mount ISO
+  sudo mount -o loop,ro "${iso_path}" "${mount_point}"
+  
+  # Copy contents
+  cp -r "${mount_point}/"* "${extract_dir}/"
+  
+  # Unmount
+  sudo umount "${mount_point}"
+  
+  printf '%s\n' "${extract_dir}"
+}
+
+# Modify initrd to add Hyper-V drivers
+modify_initrd() {
+  local iso_dir="${1}"
+  local initrd_path="${iso_dir}/live/initrd.img"
+  local initrd_work="${WORK_DIR}/initrd_work"
+  
+  info "Modifying initrd to add Hyper-V support"
+  
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    info "[DRY-RUN] Would modify initrd: ${initrd_path}"
+    return 0
+  fi
+  
+  # Extract initrd
+  mkdir -p "${initrd_work}"
+  cd "${initrd_work}"
+  gzip -dc "${initrd_path}" | cpio -idm
+  
+  # Add Hyper-V modules
+  local modules_dir="lib/modules"
+  if [[ -d "${modules_dir}" ]]; then
+    local kernel_version
+    kernel_version=$(find "${modules_dir}" -maxdepth 1 -type d -name "*.*.*" | head -1 | xargs basename)
+    local hv_modules_dir="${modules_dir}/${kernel_version}/kernel/drivers/hv"
+    
+    if [[ ! -d "${hv_modules_dir}" ]]; then
+      mkdir -p "${hv_modules_dir}"
+    fi
+    
+    # Copy Hyper-V modules from host system
+    local host_modules="/lib/modules/$(uname -r)/kernel/drivers/hv"
+    if [[ -d "${host_modules}" ]]; then
+      cp "${host_modules}"/hv_netvsc.ko "${hv_modules_dir}/" 2>/dev/null || warn "hv_netvsc.ko not found"
+      cp "${host_modules}"/hv_utils.ko "${hv_modules_dir}/" 2>/dev/null || warn "hv_utils.ko not found"
+      cp "${host_modules}"/hv_storvsc.ko "${hv_modules_dir}/" 2>/dev/null || warn "hv_storvsc.ko not found"
+      
+      # Update modules.dep
+      if command -v depmod &>/dev/null; then
+        depmod -a -b "${initrd_work}" "${kernel_version}"
+      fi
+    else
+      warn "Host Hyper-V modules not found, initrd may not work properly"
+    fi
+  fi
+  
+  # Modify init scripts to load Hyper-V modules
+  local init_script="scripts/init-premount/hyperv"
+  mkdir -p "$(dirname "${init_script}")"
+  cat > "${init_script}" << 'EOF'
+#!/bin/sh
+# Load Hyper-V drivers before network configuration
+modprobe hv_vmbus 2>/dev/null || true
+modprobe hv_netvsc 2>/dev/null || true
+modprobe hv_utils 2>/dev/null || true
+modprobe hv_storvsc 2>/dev/null || true
+EOF
+  chmod +x "${init_script}"
+  
+  # Repack initrd
+  find . | cpio -o -H newc | gzip > "${initrd_path}.new"
+  mv "${initrd_path}.new" "${initrd_path}"
+  
+  cd "${WORK_DIR}"
+}
+
+# Create modified ISO
+create_output() {
+  local iso_dir="${1}"
+  
+  info "Creating output files"
+  
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    info "[DRY-RUN] Would create output in: ${OUTPUT_DIR}"
+    return 0
+  fi
+  
+  mkdir -p "${OUTPUT_DIR}"
+  
+  # Copy modified files
+  cp "${iso_dir}/live/vmlinuz" "${OUTPUT_DIR}/"
+  cp "${iso_dir}/live/initrd.img" "${OUTPUT_DIR}/"
+  cp "${iso_dir}/live/filesystem.squashfs" "${OUTPUT_DIR}/"
+  
+  # Create PXE boot configuration
+  cat > "${OUTPUT_DIR}/pxelinux.cfg" << EOF
+DEFAULT clonezilla-hyperv
+LABEL clonezilla-hyperv
+  KERNEL vmlinuz
+  APPEND initrd=initrd.img boot=live union=overlay username=user config components quiet noswap edd=on nomodeset enforcing=0 locales= keyboard-layouts= ocs_live_run="ocs-live-general" ocs_live_extra_param="" ocs_live_batch=no net.ifnames=0 nosplash noprompt
+EOF
+  
+  info "Modified Clonezilla files created in: ${OUTPUT_DIR}"
+}
+
+# Main function
+main() {
+  load_config
+  parse_args "$@"
+  validate_config
+  
+  info "Starting Clonezilla Hyper-V modification"
+  debug "ISO URL: ${ISO_URL}"
+  debug "Output directory: ${OUTPUT_DIR}"
+  debug "Work directory: ${WORK_DIR}"
+  
+  acquire_lock
+  
+  # Create work directory
+  mkdir -p "${WORK_DIR}"
+  
+  # Process ISO
+  local iso_path
+  iso_path=$(get_iso)
+  
+  local iso_dir
+  iso_dir=$(extract_iso "${iso_path}")
+  
+  modify_initrd "${iso_dir}"
+  create_output "${iso_dir}"
+  
+  info "Clonezilla Hyper-V modification completed successfully"
+}
+
+# Run main function with all arguments
+main "$@"
