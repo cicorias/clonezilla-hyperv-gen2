@@ -56,20 +56,8 @@ clean: ## Clean up temporary and generated files
 	@find . -name "*.tmp" -delete
 	@echo "Cleanup complete!"
 
-# Install script to system (requires root)
-install: ## Install script to /usr/local/bin (requires sudo)
-	@echo "Installing clonezilla-hyperv..."
-	@sudo install -m 755 bin/clonezilla-hyperv /usr/local/bin/
-	@sudo mkdir -p /usr/local/etc/clonezilla-hyperv
-	@sudo install -m 644 etc/clonezilla-hyperv.conf /usr/local/etc/clonezilla-hyperv/
-	@echo "Installation complete!"
-
-# Uninstall script from system
-uninstall: ## Uninstall script from /usr/local/bin (requires sudo)
-	@echo "Uninstalling clonezilla-hyperv..."
-	@sudo rm -f /usr/local/bin/clonezilla-hyperv
-	@sudo rm -rf /usr/local/etc/clonezilla-hyperv
-	@echo "Uninstall complete!"
+# This component is part of a larger PXE/imaging project
+# No system installation targets - use project-level deployment instead
 
 # Development setup
 dev-setup: ## Set up development environment

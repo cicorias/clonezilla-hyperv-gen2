@@ -50,16 +50,17 @@ test/     # bats tests (optional)
 * **Exit codes:** `0` success; `2` usage; `3` config; `4` dependency; plus domain-specific from inputs.
 * Must be **shellcheck-clean** and **shfmt-formatted** (2 spaces, -ci, -sr).
 
-## 🧩 What to generate
+'## 🧩 What to generate
 
 1. **bin/${input:scriptName:my-script}** (full script, runnable)
 2. **etc/${input:scriptName:my-script}.conf** (documented defaults)
-3. **lib/logging.sh**, **lib/cli.sh**, and any additional libs only if they don’t already exist (emit their content so I can add them)
+3. **lib/logging.sh**, **lib/cli.sh**, and any additional libs only if they don't already exist (emit their content so I can add them)
+4. **docs/${input:scriptName:my-script}.md** (detailed documentation for the specific script)
 
 ## 🧪 Tests & CI (include snippets)
 
 * A minimal **bats** test for CLI parsing and one happy-path.
-* A `Makefile` fragment with `lint`, `fmt`, `test` targets.
+* A `Makefile` fragment with `lint`, `fmt`, `test` targets (no system install/uninstall - this is part of a larger project).
 
 ## 🧾 Output format (very important)
 
@@ -69,8 +70,9 @@ Return a **single Markdown response** with separate fenced blocks in this order:
 2. `etc/${input:scriptName:my-script}.conf` (ini or bash-sourced)
 3. Any new `lib/*.sh` (bash)
 4. `test/${input:scriptName:my-script}.bats` (bash)
-5. `Makefile` fragment (make)
-6. Short **USAGE** section with examples from inputs
+5. `docs/${input:scriptName:my-script}.md` (detailed documentation)
+6. `Makefile` fragment (make) - no system install targets, component of larger project
+7. Short **USAGE** section with examples from inputs
 
 ## 🛡️ Non-functional rules
 

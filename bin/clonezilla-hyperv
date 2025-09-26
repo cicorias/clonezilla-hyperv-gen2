@@ -28,6 +28,7 @@ readonly DEFAULT_WORK_DIR="./work"
 readonly DEFAULT_TIMEOUT="300"
 readonly DEFAULT_RETRIES="3"
 readonly DEFAULT_SLEEP="2"
+readonly DEFAULT_DRIVER_TYPE="hyperv"
 
 # Global variables
 ISO_URL="${ISO_URL:-${DEFAULT_ISO_URL}}"
@@ -36,6 +37,7 @@ WORK_DIR="${WORK_DIR:-${DEFAULT_WORK_DIR}}"
 TIMEOUT="${TIMEOUT:-${DEFAULT_TIMEOUT}}"
 RETRIES="${RETRIES:-${DEFAULT_RETRIES}}"
 SLEEP="${SLEEP:-${DEFAULT_SLEEP}}"
+DRIVER_TYPE="${DRIVER_TYPE:-${DEFAULT_DRIVER_TYPE}}"
 QUIET="${QUIET:-false}"
 DRY_RUN="${DRY_RUN:-false}"
 LOCKFILE="/tmp/${SCRIPT_NAME}.lock"
@@ -140,6 +142,7 @@ OPTIONS:
     -i, --iso URL           Clonezilla Live ISO URL or file path (required)
     -o, --output DIR        Output directory (default: ${DEFAULT_OUTPUT_DIR})
     -w, --work-dir DIR      Working directory (default: ${DEFAULT_WORK_DIR})
+    -d, --driver-type TYPE  Network driver type: hyperv, generic (default: ${DEFAULT_DRIVER_TYPE})
     -q, --quiet             Suppress non-error output
         --dry-run           Show what would be done without making changes
     -h, --help              Show this help message
@@ -148,7 +151,8 @@ OPTIONS:
 EXAMPLES:
     ${SCRIPT_NAME} -i clonezilla-live-3.2.2-15-amd64.iso
     ${SCRIPT_NAME} --dry-run -i https://downloads.sourceforge.net/clonezilla/clonezilla-live-3.2.2-15-amd64.iso
-    ${SCRIPT_NAME} -i clonezilla.iso -o /tftpboot/clonezilla-hyperv
+    ${SCRIPT_NAME} -i clonezilla.iso -o /tftpboot/clonezilla-hyperv -d hyperv
+    ${SCRIPT_NAME} -i clonezilla.iso -d generic
 
 EXIT CODES:
     0   Success
@@ -178,6 +182,11 @@ parse_args() {
       -w|--work-dir)
         require_nonempty "WORK_DIR" "${2:-}"
         WORK_DIR="${2}"
+        shift 2
+        ;;
+      -d|--driver-type)
+        require_nonempty "DRIVER_TYPE" "${2:-}"
+        DRIVER_TYPE="${2}"
         shift 2
         ;;
       -q|--quiet)
@@ -212,6 +221,16 @@ validate_config() {
   require_int "TIMEOUT" "${TIMEOUT}"
   require_int "RETRIES" "${RETRIES}"
   require_int "SLEEP" "${SLEEP}"
+  
+  # Validate driver type
+  case "${DRIVER_TYPE}" in
+    hyperv|generic)
+      debug "Using driver type: ${DRIVER_TYPE}"
+      ;;
+    *)
+      die "Invalid driver type: ${DRIVER_TYPE}. Supported: hyperv, generic" 3
+      ;;
+  esac
   
   # Check dependencies
   require_cmd "curl"
@@ -273,53 +292,29 @@ extract_iso() {
   printf '%s\n' "${extract_dir}"
 }
 
-# Modify initrd to add Hyper-V drivers
-modify_initrd() {
-  local iso_dir="${1}"
-  local initrd_path="${iso_dir}/live/initrd.img"
-  local initrd_work="${WORK_DIR}/initrd_work"
+# Add Hyper-V specific drivers and init scripts
+add_hyperv_drivers() {
+  local initrd_work="${1}"
+  local modules_dir="${initrd_work}/lib/modules"
+  local kernel_version="${2}"
   
-  info "Modifying initrd to add Hyper-V support"
-  
-  if [[ "${DRY_RUN}" == "true" ]]; then
-    info "[DRY-RUN] Would modify initrd: ${initrd_path}"
-    return 0
+  local hv_modules_dir="${modules_dir}/${kernel_version}/kernel/drivers/hv"
+  if [[ ! -d "${hv_modules_dir}" ]]; then
+    mkdir -p "${hv_modules_dir}"
   fi
   
-  # Extract initrd
-  mkdir -p "${initrd_work}"
-  cd "${initrd_work}"
-  gzip -dc "${initrd_path}" | cpio -idm
-  
-  # Add Hyper-V modules
-  local modules_dir="lib/modules"
-  if [[ -d "${modules_dir}" ]]; then
-    local kernel_version
-    kernel_version=$(find "${modules_dir}" -maxdepth 1 -type d -name "*.*.*" | head -1 | xargs basename)
-    local hv_modules_dir="${modules_dir}/${kernel_version}/kernel/drivers/hv"
-    
-    if [[ ! -d "${hv_modules_dir}" ]]; then
-      mkdir -p "${hv_modules_dir}"
-    fi
-    
-    # Copy Hyper-V modules from host system
-    local host_modules="/lib/modules/$(uname -r)/kernel/drivers/hv"
-    if [[ -d "${host_modules}" ]]; then
-      cp "${host_modules}"/hv_netvsc.ko "${hv_modules_dir}/" 2>/dev/null || warn "hv_netvsc.ko not found"
-      cp "${host_modules}"/hv_utils.ko "${hv_modules_dir}/" 2>/dev/null || warn "hv_utils.ko not found"
-      cp "${host_modules}"/hv_storvsc.ko "${hv_modules_dir}/" 2>/dev/null || warn "hv_storvsc.ko not found"
-      
-      # Update modules.dep
-      if command -v depmod &>/dev/null; then
-        depmod -a -b "${initrd_work}" "${kernel_version}"
-      fi
-    else
-      warn "Host Hyper-V modules not found, initrd may not work properly"
-    fi
+  # Copy Hyper-V modules from host system
+  local host_modules="/lib/modules/$(uname -r)/kernel/drivers/hv"
+  if [[ -d "${host_modules}" ]]; then
+    cp "${host_modules}"/hv_netvsc.ko "${hv_modules_dir}/" 2>/dev/null || warn "hv_netvsc.ko not found"
+    cp "${host_modules}"/hv_utils.ko "${hv_modules_dir}/" 2>/dev/null || warn "hv_utils.ko not found"
+    cp "${host_modules}"/hv_storvsc.ko "${hv_modules_dir}/" 2>/dev/null || warn "hv_storvsc.ko not found"
+  else
+    warn "Host Hyper-V modules not found, initrd may not work properly"
   fi
   
-  # Modify init scripts to load Hyper-V modules
-  local init_script="scripts/init-premount/hyperv"
+  # Create Hyper-V init script
+  local init_script="${initrd_work}/scripts/init-premount/hyperv"
   mkdir -p "$(dirname "${init_script}")"
   cat > "${init_script}" << 'EOF'
 #!/bin/sh
@@ -330,6 +325,66 @@ modprobe hv_utils 2>/dev/null || true
 modprobe hv_storvsc 2>/dev/null || true
 EOF
   chmod +x "${init_script}"
+}
+
+# Add generic network drivers (placeholder for future expansion)
+add_generic_drivers() {
+  local initrd_work="${1}"
+  local kernel_version="${2}"
+  
+  info "Generic driver support - no additional drivers added"
+  
+  # Create generic init script for common network modules
+  local init_script="${initrd_work}/scripts/init-premount/generic-net"
+  mkdir -p "$(dirname "${init_script}")"
+  cat > "${init_script}" << 'EOF'
+#!/bin/sh
+# Load common network drivers
+modprobe e1000e 2>/dev/null || true
+modprobe r8169 2>/dev/null || true
+modprobe igb 2>/dev/null || true
+EOF
+  chmod +x "${init_script}"
+}
+
+# Modify initrd to add network drivers based on driver type
+modify_initrd() {
+  local iso_dir="${1}"
+  local initrd_path="${iso_dir}/live/initrd.img"
+  local initrd_work="${WORK_DIR}/initrd_work"
+  
+  info "Modifying initrd to add ${DRIVER_TYPE} support"
+  
+  if [[ "${DRY_RUN}" == "true" ]]; then
+    info "[DRY-RUN] Would modify initrd: ${initrd_path} with driver type: ${DRIVER_TYPE}"
+    return 0
+  fi
+  
+  # Extract initrd
+  mkdir -p "${initrd_work}"
+  cd "${initrd_work}"
+  gzip -dc "${initrd_path}" | cpio -idm
+  
+  # Add drivers based on type
+  local modules_dir="lib/modules"
+  if [[ -d "${modules_dir}" ]]; then
+    local kernel_version
+    kernel_version=$(find "${modules_dir}" -maxdepth 1 -type d -name "*.*.*" | head -1 | xargs basename)
+    
+    case "${DRIVER_TYPE}" in
+      hyperv)
+        add_hyperv_drivers "${initrd_work}" "${kernel_version}"
+        ;;
+      generic)
+        add_generic_drivers "${initrd_work}" "${kernel_version}"
+        ;;
+    esac
+    
+    # Update modules.dep
+    if command -v depmod &>/dev/null; then
+      depmod -a -b "${initrd_work}" "${kernel_version}"
+    fi
+  fi
   
   # Repack initrd
   find . | cpio -o -H newc | gzip > "${initrd_path}.new"
