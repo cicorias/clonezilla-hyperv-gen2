@@ -147,8 +147,45 @@ output/
 
 ### Development Dependencies
 - `shellcheck` - Shell script linting
-- `shfmt` - Shell script formatting
-- `bats` - Bash testing framework
+- `shfmt` - Shell script formatting  
+- `bats` - Bash testing framework (optional for testing)
+
+#### Installation Commands
+
+**Ubuntu/Debian:**
+```bash
+# Install shellcheck and shfmt
+sudo apt update
+sudo apt install shellcheck shfmt
+
+# Install bats (optional)
+sudo apt install bats
+```
+
+**RHEL/CentOS/Fedora:**
+```bash
+# Install shellcheck
+sudo dnf install shellcheck
+
+# Install shfmt (may need EPEL or manual installation)
+sudo dnf install golang
+go install mvdan.cc/sh/v3/cmd/shfmt@latest
+
+# Install bats (optional)
+sudo dnf install bats
+```
+
+**macOS:**
+```bash
+# Using Homebrew
+brew install shellcheck shfmt bats-core
+```
+
+**Check Dependencies:**
+```bash
+# Run the dependency check
+make deps
+```
 
 ## Contributing
 

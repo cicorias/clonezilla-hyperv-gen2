@@ -7,7 +7,7 @@ IFS=$'\n\t'
 # =============================================================================
 # Version: 1.0.0
 # Author: Auto-generated script
-# Description: Adds Hyper-V drivers to Clonezilla Live initrd for UEFI PXE boot
+# Description: Adds Hyper-V drivers to Clonezilla Live initrd for UEFI GRUB 2 boot
 # =============================================================================
 
 readonly SCRIPT_NAME="$(basename "${0}")"
@@ -29,6 +29,9 @@ readonly DEFAULT_TIMEOUT="300"
 readonly DEFAULT_RETRIES="3"
 readonly DEFAULT_SLEEP="2"
 readonly DEFAULT_DRIVER_TYPE="hyperv"
+readonly DEFAULT_PXE_SERVER_IP="10.1.1.1"
+readonly DEFAULT_PXE_NETWORK_BOOT="true"
+readonly DEFAULT_PXE_FILESYSTEM_PATH="clonezilla-hyperv/filesystem.squashfs"
 
 # Global variables
 ISO_URL="${ISO_URL:-${DEFAULT_ISO_URL}}"
@@ -38,6 +41,9 @@ TIMEOUT="${TIMEOUT:-${DEFAULT_TIMEOUT}}"
 RETRIES="${RETRIES:-${DEFAULT_RETRIES}}"
 SLEEP="${SLEEP:-${DEFAULT_SLEEP}}"
 DRIVER_TYPE="${DRIVER_TYPE:-${DEFAULT_DRIVER_TYPE}}"
+PXE_SERVER_IP="${PXE_SERVER_IP:-${DEFAULT_PXE_SERVER_IP}}"
+PXE_NETWORK_BOOT="${PXE_NETWORK_BOOT:-${DEFAULT_PXE_NETWORK_BOOT}}"
+PXE_FILESYSTEM_PATH="${PXE_FILESYSTEM_PATH:-${DEFAULT_PXE_FILESYSTEM_PATH}}"
 QUIET="${QUIET:-false}"
 DRY_RUN="${DRY_RUN:-false}"
 LOCKFILE="/tmp/${SCRIPT_NAME}.lock"
@@ -65,6 +71,8 @@ cleanup() {
   [[ -f "${LOCKFILE}" ]] && rm -f "${LOCKFILE}"
   if [[ -d "${WORK_DIR}" && "${WORK_DIR}" != "/" ]]; then
     debug "Cleaning up work directory: ${WORK_DIR}"
+    # Change permissions to allow deletion
+    chmod -R u+w "${WORK_DIR}" 2>/dev/null || true
     rm -rf "${WORK_DIR}"
   fi
   exit ${exit_code}
@@ -136,13 +144,16 @@ show_usage() {
   cat << EOF
 Usage: ${SCRIPT_NAME} [OPTIONS]
 
-Modify Clonezilla Live ISO to add Hyper-V support for UEFI PXE boot.
+Modify Clonezilla Live ISO to add Hyper-V support for UEFI GRUB 2 boot.
 
 OPTIONS:
     -i, --iso URL           Clonezilla Live ISO URL or file path (required)
     -o, --output DIR        Output directory (default: ${DEFAULT_OUTPUT_DIR})
     -w, --work-dir DIR      Working directory (default: ${DEFAULT_WORK_DIR})
     -d, --driver-type TYPE  Network driver type: hyperv, generic (default: ${DEFAULT_DRIVER_TYPE})
+    -s, --pxe-server IP     PXE server IP address (default: ${DEFAULT_PXE_SERVER_IP})
+        --pxe-path PATH     HTTP path for filesystem.squashfs (default: ${DEFAULT_PXE_FILESYSTEM_PATH})
+        --local-boot        Generate local boot config (no network fetch)
     -q, --quiet             Suppress non-error output
         --dry-run           Show what would be done without making changes
     -h, --help              Show this help message
@@ -188,6 +199,20 @@ parse_args() {
         require_nonempty "DRIVER_TYPE" "${2:-}"
         DRIVER_TYPE="${2}"
         shift 2
+        ;;
+      -s|--pxe-server)
+        require_nonempty "PXE_SERVER_IP" "${2:-}"
+        PXE_SERVER_IP="${2}"
+        shift 2
+        ;;
+      --pxe-path)
+        require_nonempty "PXE_FILESYSTEM_PATH" "${2:-}"
+        PXE_FILESYSTEM_PATH="${2}"
+        shift 2
+        ;;
+      --local-boot)
+        PXE_NETWORK_BOOT="false"
+        shift
         ;;
       -q|--quiet)
         QUIET=true
@@ -247,16 +272,16 @@ get_iso() {
   local iso_path="${WORK_DIR}/clonezilla.iso"
   
   if [[ "${ISO_URL}" =~ ^https?:// ]]; then
-    info "Downloading ISO from: ${ISO_URL}"
+    info "Downloading ISO from: ${ISO_URL}" >&2
     if [[ "${DRY_RUN}" == "true" ]]; then
-      info "[DRY-RUN] Would download: ${ISO_URL} -> ${iso_path}"
+      info "[DRY-RUN] Would download: ${ISO_URL} -> ${iso_path}" >&2
     else
       retry "${RETRIES}" "${SLEEP}" curl -L --max-time "${TIMEOUT}" -o "${iso_path}" "${ISO_URL}"
     fi
   else
-    info "Copying ISO from: ${ISO_URL}"
+    info "Copying ISO from: ${ISO_URL}" >&2
     if [[ "${DRY_RUN}" == "true" ]]; then
-      info "[DRY-RUN] Would copy: ${ISO_URL} -> ${iso_path}"
+      info "[DRY-RUN] Would copy: ${ISO_URL} -> ${iso_path}" >&2
     else
       cp "${ISO_URL}" "${iso_path}"
     fi
@@ -267,14 +292,15 @@ get_iso() {
 
 # Extract ISO contents
 extract_iso() {
-  local iso_path="${1}"
-  local mount_point="${WORK_DIR}/iso_mount"
-  local extract_dir="${WORK_DIR}/iso_extract"
+  local iso_path="$(realpath "${1}")"
+  local work_dir_abs="$(cd "${WORK_DIR}" && pwd)"
+  local mount_point="${work_dir_abs}/iso_mount"
+  local extract_dir="${work_dir_abs}/iso_extract"
   
-  info "Extracting ISO contents"
+  info "Extracting ISO contents" >&2
   
   if [[ "${DRY_RUN}" == "true" ]]; then
-    info "[DRY-RUN] Would extract ISO: ${iso_path} -> ${extract_dir}"
+    info "[DRY-RUN] Would extract ISO: ${iso_path} -> ${extract_dir}" >&2
     return 0
   fi
   
@@ -283,8 +309,11 @@ extract_iso() {
   # Mount ISO
   sudo mount -o loop,ro "${iso_path}" "${mount_point}"
   
-  # Copy contents
+  # Copy contents and fix permissions
   cp -r "${mount_point}/"* "${extract_dir}/"
+  
+  # Fix permissions on copied files to make them writable
+  chmod -R u+w "${extract_dir}"
   
   # Unmount
   sudo umount "${mount_point}"
@@ -350,8 +379,8 @@ EOF
 # Modify initrd to add network drivers based on driver type
 modify_initrd() {
   local iso_dir="${1}"
-  local initrd_path="${iso_dir}/live/initrd.img"
-  local initrd_work="${WORK_DIR}/initrd_work"
+  local initrd_path="$(realpath "${iso_dir}/live/initrd.img")"
+  local initrd_work="$(realpath "${WORK_DIR}")/initrd_work"
   
   info "Modifying initrd to add ${DRIVER_TYPE} support"
   
@@ -362,8 +391,15 @@ modify_initrd() {
   
   # Extract initrd
   mkdir -p "${initrd_work}"
+  local original_dir="$(pwd)"
   cd "${initrd_work}"
-  gzip -dc "${initrd_path}" | cpio -idm
+  
+  # Check if initrd is gzipped or not
+  if file "${initrd_path}" | grep -q gzip; then
+    gzip -dc "${initrd_path}" | cpio -idm
+  else
+    cpio -idm < "${initrd_path}"
+  fi
   
   # Add drivers based on type
   local modules_dir="lib/modules"
@@ -386,11 +422,11 @@ modify_initrd() {
     fi
   fi
   
-  # Repack initrd
-  find . | cpio -o -H newc | gzip > "${initrd_path}.new"
+  # Repack initrd (without gzip to match original format)
+  find . | cpio -o -H newc > "${initrd_path}.new"
   mv "${initrd_path}.new" "${initrd_path}"
   
-  cd "${WORK_DIR}"
+  cd "${original_dir}"
 }
 
 # Create modified ISO
@@ -411,15 +447,79 @@ create_output() {
   cp "${iso_dir}/live/initrd.img" "${OUTPUT_DIR}/"
   cp "${iso_dir}/live/filesystem.squashfs" "${OUTPUT_DIR}/"
   
-  # Create PXE boot configuration
-  cat > "${OUTPUT_DIR}/pxelinux.cfg" << EOF
-DEFAULT clonezilla-hyperv
-LABEL clonezilla-hyperv
-  KERNEL vmlinuz
-  APPEND initrd=initrd.img boot=live union=overlay username=user config components quiet noswap edd=on nomodeset enforcing=0 locales= keyboard-layouts= ocs_live_run="ocs-live-general" ocs_live_extra_param="" ocs_live_batch=no net.ifnames=0 nosplash noprompt
+  # Create GRUB 2 boot configuration for UEFI PXE
+  if [[ "${PXE_NETWORK_BOOT}" == "true" ]]; then
+    # Generate PXE network boot configuration with fetch parameter
+    cat > "${OUTPUT_DIR}/grub.cfg" << EOF
+# GRUB 2 configuration for Clonezilla Live with Hyper-V support
+# Network PXE boot configuration
+
+set timeout=10
+set default=0
+
+# Set menu colors for better visibility
+set color_normal=white/black
+set color_highlight=black/light-gray
+
+# Primary menu entry for Clonezilla Live with Hyper-V drivers
+menuentry "Clonezilla Live (Hyper-V)" {
+    echo "Loading Clonezilla Live with Hyper-V support..."
+    linux (tftp)/vmlinuz ${KERNEL_PARAMS} fetch=http://${PXE_SERVER_IP}/${PXE_FILESYSTEM_PATH}
+    initrd (tftp)/initrd.img
+}
+
+# Alternative entry with verbose output for troubleshooting
+menuentry "Clonezilla Live (Hyper-V) - Verbose" {
+    echo "Loading Clonezilla Live with Hyper-V support (verbose mode)..."
+    linux (tftp)/vmlinuz boot=live union=overlay username=user config components edd=on nomodeset enforcing=0 locales= keyboard-layouts= ocs_live_run="ocs-live-general" ocs_live_extra_param="" ocs_live_batch=no net.ifnames=0 fetch=http://${PXE_SERVER_IP}/${PXE_FILESYSTEM_PATH}
+    initrd (tftp)/initrd.img
+}
+
+# Safe mode entry with minimal parameters
+menuentry "Clonezilla Live (Hyper-V) - Safe Mode" {
+    echo "Loading Clonezilla Live with Hyper-V support (safe mode)..."
+    linux (tftp)/vmlinuz boot=live union=overlay username=user config components quiet noswap edd=on nomodeset enforcing=0 net.ifnames=0 nosplash noprompt fetch=http://${PXE_SERVER_IP}/${PXE_FILESYSTEM_PATH}
+    initrd (tftp)/initrd.img
+}
 EOF
+  else
+    # Generate local/ISO boot configuration without fetch parameter
+    cat > "${OUTPUT_DIR}/grub.cfg" << 'EOF'
+# GRUB 2 configuration for Clonezilla Live with Hyper-V support
+# Local/ISO boot configuration
+
+set timeout=10
+set default=0
+
+# Set menu colors for better visibility
+set color_normal=white/black
+set color_highlight=black/light-gray
+
+# Primary menu entry for Clonezilla Live with Hyper-V drivers
+menuentry "Clonezilla Live (Hyper-V)" {
+    echo "Loading Clonezilla Live with Hyper-V support..."
+    linux vmlinuz boot=live union=overlay username=user config components quiet noswap edd=on nomodeset enforcing=0 locales= keyboard-layouts= ocs_live_run="ocs-live-general" ocs_live_extra_param="" ocs_live_batch=no net.ifnames=0 nosplash noprompt
+    initrd initrd.img
+}
+
+# Alternative entry with verbose output for troubleshooting
+menuentry "Clonezilla Live (Hyper-V) - Verbose" {
+    echo "Loading Clonezilla Live with Hyper-V support (verbose mode)..."
+    linux vmlinuz boot=live union=overlay username=user config components edd=on nomodeset enforcing=0 locales= keyboard-layouts= ocs_live_run="ocs-live-general" ocs_live_extra_param="" ocs_live_batch=no net.ifnames=0
+    initrd initrd.img
+}
+
+# Safe mode entry with minimal parameters
+menuentry "Clonezilla Live (Hyper-V) - Safe Mode" {
+    echo "Loading Clonezilla Live with Hyper-V support (safe mode)..."
+    linux vmlinuz boot=live union=overlay username=user config components quiet noswap edd=on nomodeset enforcing=0 net.ifnames=0 nosplash noprompt
+    initrd initrd.img
+}
+EOF
+  fi
   
   info "Modified Clonezilla files created in: ${OUTPUT_DIR}"
+  info "Generated GRUB 2 configuration for UEFI PXE boot: ${OUTPUT_DIR}/grub.cfg"
 }
 
 # Main function

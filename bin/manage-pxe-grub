@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# =============================================================================
+# manage-pxe-grub - Manage GRUB configurations for PXE server
+# =============================================================================
+# Version: 1.0.0
+# Description: Manage local system GRUB vs PXE network boot GRUB configurations
+# =============================================================================
+
+readonly SCRIPT_NAME="$(basename "${0}")"
+readonly GRUB_D_DIR="/etc/grub.d"
+readonly GRUB_D_BACKUP="/etc/grub.d.backup"
+readonly PXE_TFTP_GRUB="/srv/tftp/grub/grub.cfg"
+
+# Colors
+readonly GREEN='\033[0;32m'
+readonly YELLOW='\033[1;33m'
+readonly BLUE='\033[0;34m'
+readonly NC='\033[0m'
+
+info() {
+    printf "${BLUE}[INFO]${NC} %s\n" "$*" >&2
+}
+
+warn() {
+    printf "${YELLOW}[WARN]${NC} %s\n" "$*" >&2
+}
+
+success() {
+    printf "${GREEN}[SUCCESS]${NC} %s\n" "$*" >&2
+}
+
+show_usage() {
+    cat << EOF
+Usage: ${SCRIPT_NAME} [COMMAND]
+
+Manage GRUB configurations for PXE server setup.
+
+COMMANDS:
+    status      Show current GRUB configuration status
+    clean       Set minimal local GRUB configuration (current state)
+    restore     Restore full system GRUB configuration from backup
+    update      Update local GRUB configuration (/boot/grub/grub.cfg)
+    pxe-status  Show PXE GRUB configuration status
+
+CONFIGURATION:
+    - Local System GRUB: /boot/grub/grub.cfg (generated from /etc/grub.d/*)
+    - PXE Network GRUB:  /srv/tftp/grub/grub.cfg (served via TFTP)
+    - Backup Location:   /etc/grub.d.backup/
+
+The PXE server uses TWO separate GRUB configurations:
+1. Local system boot (for server maintenance)
+2. Network PXE boot (for client imaging)
+
+EOF
+}
+
+show_status() {
+    info "GRUB Configuration Status"
+    echo
+    
+    echo "📁 Local System GRUB Scripts (/etc/grub.d):"
+    echo "   ENABLED:"
+    ls -la "${GRUB_D_DIR}/" | grep '^-rwx' | awk '{print "     ✅ " $9}' || echo "     None"
+    echo "   DISABLED:"  
+    ls -la "${GRUB_D_DIR}/" | grep '^-rw-' | grep -v README | awk '{print "     ❌ " $9}' || echo "     None"
+    
+    echo
+    echo "🌐 PXE Network GRUB:"
+    if [[ -f "${PXE_TFTP_GRUB}" ]]; then
+        echo "   ✅ PXE GRUB config: ${PXE_TFTP_GRUB}"
+        local clonezilla_entries
+        clonezilla_entries=$(grep -c "Clonezilla Live" "${PXE_TFTP_GRUB}" 2>/dev/null || echo "0")
+        echo "   📋 Clonezilla entries: ${clonezilla_entries}"
+    else
+        echo "   ❌ PXE GRUB config not found: ${PXE_TFTP_GRUB}"
+    fi
+    
+    echo
+    echo "💾 Backup Status:"
+    if [[ -d "${GRUB_D_BACKUP}" ]]; then
+        local backup_count
+        backup_count=$(ls -1 "${GRUB_D_BACKUP}/" | wc -l)
+        echo "   ✅ Backup available: ${GRUB_D_BACKUP} (${backup_count} files)"
+    else
+        echo "   ❌ No backup found: ${GRUB_D_BACKUP}"
+    fi
+    
+    echo
+    echo "🔧 Configuration Summary:"
+    echo "   • Local system GRUB is MINIMAL (PXE server optimized)"
+    echo "   • PXE network boot uses separate configuration"
+    echo "   • Unnecessary OS detection and features are disabled"
+}
+
+set_clean_config() {
+    info "Setting minimal GRUB configuration for PXE server..."
+    
+    # Ensure backup exists
+    if [[ ! -d "${GRUB_D_BACKUP}" ]]; then
+        warn "Creating backup first..."
+        sudo mkdir -p "${GRUB_D_BACKUP}"
+        sudo cp -r "${GRUB_D_DIR}"/* "${GRUB_D_BACKUP}/"
+    fi
+    
+    # Disable unnecessary scripts (keep current state)
+    local scripts_to_disable=(
+        "10_linux_zfs"
+        "20_linux_xen" 
+        "30_os-prober"
+        "30_uefi-firmware"
+        "35_fwupd"
+    )
+    
+    for script in "${scripts_to_disable[@]}"; do
+        if [[ -x "${GRUB_D_DIR}/${script}" ]]; then
+            info "Disabling ${script}"
+            sudo chmod -x "${GRUB_D_DIR}/${script}"
+        fi
+    done
+    
+    success "Minimal GRUB configuration set"
+    info "Run '${SCRIPT_NAME} update' to apply changes"
+}
+
+restore_config() {
+    info "Restoring full system GRUB configuration..."
+    
+    if [[ ! -d "${GRUB_D_BACKUP}" ]]; then
+        warn "No backup found at ${GRUB_D_BACKUP}"
+        return 1
+    fi
+    
+    # Restore executable permissions
+    cd "${GRUB_D_BACKUP}"
+    for script in *; do
+        if [[ -f "${GRUB_D_DIR}/${script}" && -x "${GRUB_D_BACKUP}/${script}" ]]; then
+            info "Re-enabling ${script}"
+            sudo chmod +x "${GRUB_D_DIR}/${script}"
+        fi
+    done
+    
+    success "Full GRUB configuration restored"
+    info "Run '${SCRIPT_NAME} update' to apply changes"
+}
+
+update_grub_config() {
+    info "Updating local system GRUB configuration..."
+    sudo update-grub
+    success "GRUB configuration updated"
+}
+
+show_pxe_status() {
+    info "PXE Network Boot Status"
+    echo
+    
+    local clonezilla_grub="/srv/tftp/grub/grub-clonezilla-hyperv.cfg"
+    
+    if [[ -f "${PXE_TFTP_GRUB}" ]]; then
+        echo "📋 Main PXE GRUB Configuration:"
+        cat "${PXE_TFTP_GRUB}" | sed 's/^/   | /'
+        echo
+    fi
+    
+    if [[ -f "${clonezilla_grub}" ]]; then
+        echo "📋 Clonezilla Hyper-V Menu Entries:"
+        grep "menuentry" "${clonezilla_grub}" | sed 's/^/   • /'
+        echo
+        
+        echo "🔗 Network Configuration:"
+        local server_ip
+        server_ip=$(grep -o 'http://[^/]*' "${clonezilla_grub}" | head -1 | sed 's|http://||' || echo "Not configured")
+        echo "   • PXE Server IP: ${server_ip}"
+        
+        local filesystem_path
+        filesystem_path=$(grep -o 'fetch=http://[^[:space:]]*' "${clonezilla_grub}" | head -1 | sed 's|fetch=http://[^/]*/||' || echo "Not found")
+        echo "   • Filesystem Path: /${filesystem_path}"
+        
+        # Test HTTP access
+        if command -v curl >/dev/null 2>&1; then
+            local test_url="http://localhost/${filesystem_path}"
+            if curl -f -s -I "${test_url}" >/dev/null 2>&1; then
+                echo "   • HTTP Access: ✅ Working"
+            else
+                echo "   • HTTP Access: ❌ Failed"
+            fi
+        fi
+        
+        # Check TFTP files
+        echo
+        echo "📁 TFTP Boot Files:"
+        local tftp_dir="/srv/tftp/grub/clonezilla-hyperv"
+        if [[ -d "${tftp_dir}" ]]; then
+            ls -lh "${tftp_dir}"/ | tail -n +2 | awk '{print "   • " $9 " (" $5 ")"}'
+        else
+            echo "   ❌ TFTP directory not found: ${tftp_dir}"
+        fi
+    else
+        echo "❌ Clonezilla GRUB configuration not found: ${clonezilla_grub}"
+    fi
+}
+
+main() {
+    case "${1:-}" in
+        status)
+            show_status
+            ;;
+        clean)
+            set_clean_config
+            ;;
+        restore)
+            restore_config
+            ;;
+        update)
+            update_grub_config
+            ;;
+        pxe-status)
+            show_pxe_status
+            ;;
+        -h|--help|help)
+            show_usage
+            ;;
+        "")
+            show_usage
+            exit 1
+            ;;
+        *)
+            echo "Unknown command: $1"
+            show_usage
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"
